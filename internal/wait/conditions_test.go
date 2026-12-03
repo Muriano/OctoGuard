@@ -3,7 +3,9 @@ package wait
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/Muriano/OctoGuard/internal/gh"
 	"github.com/Muriano/OctoGuard/internal/ref"
@@ -28,7 +30,7 @@ func TestChecksGreen_NoRequiredChecksUsesAll(t *testing.T) {
 		{"no checks at all", []gh.Check{}, false},
 	} {
 		cur := Snapshot{Checks: tc.checks}
-		if met, _ := Evaluate(ChecksGreen, cur, cur); met != tc.met {
+		if met, _ := Evaluate(ChecksGreen, cur, cur, time.Time{}); met != tc.met {
 			t.Errorf("%s: met = %t, want %t", tc.name, met, tc.met)
 		}
 		if Failed(ChecksGreen, cur) {
@@ -39,7 +41,7 @@ func TestChecksGreen_NoRequiredChecksUsesAll(t *testing.T) {
 
 func TestChecksDone_NoChecksIsNotMet(t *testing.T) {
 	cur := Snapshot{Checks: []gh.Check{}}
-	if met, _ := Evaluate(ChecksDone, cur, cur); met {
+	if met, _ := Evaluate(ChecksDone, cur, cur, time.Time{}); met {
 		t.Error("checks-done met with no checks reported")
 	}
 }
@@ -49,14 +51,14 @@ func TestChecksGreen_RequiredOnly(t *testing.T) {
 		Checks:   []gh.Check{done("ci", "success"), done("optional", "failure")},
 		Required: []string{"ci"},
 	}
-	if met, _ := Evaluate(ChecksGreen, cur, cur); !met {
+	if met, _ := Evaluate(ChecksGreen, cur, cur, time.Time{}); !met {
 		t.Error("a failing non-required check must not block checks-green")
 	}
 	if Failed(ChecksGreen, cur) {
 		t.Error("a failing non-required check must not fail checks-green")
 	}
 	missing := Snapshot{Checks: []gh.Check{done("ci", "success")}, Required: []string{"ci", "lint"}}
-	if met, _ := Evaluate(ChecksGreen, missing, missing); met {
+	if met, _ := Evaluate(ChecksGreen, missing, missing, time.Time{}); met {
 		t.Error("a required check that has not reported yet must keep checks-green pending")
 	}
 }
@@ -67,7 +69,7 @@ func TestChecksGreen_SkippedNeutralCount(t *testing.T) {
 			Checks:   []gh.Check{done("a", "success"), done("b", "skipped"), done("c", "neutral")},
 			Required: required,
 		}
-		if met, _ := Evaluate(ChecksGreen, cur, cur); !met {
+		if met, _ := Evaluate(ChecksGreen, cur, cur, time.Time{}); !met {
 			t.Errorf("required=%v: skipped and neutral must count as green", required)
 		}
 	}
@@ -76,7 +78,7 @@ func TestChecksGreen_SkippedNeutralCount(t *testing.T) {
 func TestChecksGreen_FailureReturnsFailed(t *testing.T) {
 	for _, conclusion := range []string{"failure", "cancelled", "timed_out"} {
 		cur := Snapshot{Checks: []gh.Check{done("a", "success"), done("b", conclusion), check("c", "in_progress", "")}}
-		if met, _ := Evaluate(ChecksGreen, cur, cur); met {
+		if met, _ := Evaluate(ChecksGreen, cur, cur, time.Time{}); met {
 			t.Errorf("%s: met = true", conclusion)
 		}
 		if !Failed(ChecksGreen, cur) {
@@ -104,7 +106,7 @@ func TestChecksDone(t *testing.T) {
 		{[]gh.Check{{Name: "s", Kind: "status", Status: "pending"}}, false},
 	} {
 		cur := Snapshot{Checks: tc.checks}
-		if met, _ := Evaluate(ChecksDone, cur, cur); met != tc.met {
+		if met, _ := Evaluate(ChecksDone, cur, cur, time.Time{}); met != tc.met {
 			t.Errorf("%v: met = %t, want %t", tc.checks, met, tc.met)
 		}
 	}
@@ -147,11 +149,11 @@ func TestEvaluate_Events(t *testing.T) {
 		{"merged", Merged, merged, true},
 		{"closed without merge", Merged, closed, false},
 	} {
-		if met, changes := Evaluate(tc.cond, base, tc.cur); met != tc.met {
+		if met, changes := Evaluate(tc.cond, base, tc.cur, time.Time{}); met != tc.met {
 			t.Errorf("%s: met = %t, want %t (changes %v)", tc.name, met, tc.met, changes)
 		}
 	}
-	_, changes := Evaluate(Closed, base, merged)
+	_, changes := Evaluate(Closed, base, merged, time.Time{})
 	if len(changes) != 2 || changes[0] != (Change{Kind: "state", From: "open", To: "closed"}) || changes[1].Kind != "merged" {
 		t.Errorf("changes = %+v", changes)
 	}
@@ -160,11 +162,11 @@ func TestEvaluate_Events(t *testing.T) {
 func TestEvaluate_RunDone(t *testing.T) {
 	prev := Snapshot{RunStatus: "in_progress"}
 	cur := Snapshot{RunStatus: "completed", Conclusion: "failure"}
-	met, changes := Evaluate(Done, prev, cur)
+	met, changes := Evaluate(Done, prev, cur, time.Time{})
 	if !met || len(changes) != 1 || changes[0].To != "completed" {
 		t.Errorf("met = %t, changes = %+v", met, changes)
 	}
-	if met, _ := Evaluate(Done, prev, prev); met {
+	if met, _ := Evaluate(Done, prev, prev, time.Time{}); met {
 		t.Error("in_progress run: met = true")
 	}
 }
@@ -214,7 +216,7 @@ func TestChanged_MergeableState(t *testing.T) {
 		{"clean", "clean", false},
 	} {
 		prev, cur := Snapshot{State: "open", MergeableState: tc.from}, Snapshot{State: "open", MergeableState: tc.to}
-		met, changes := Evaluate(Changed, prev, cur)
+		met, changes := Evaluate(Changed, prev, cur, time.Time{})
 		if met != tc.met {
 			t.Errorf("%q -> %q: met = %t, want %t (%v)", tc.from, tc.to, met, tc.met, changes)
 		}
@@ -227,5 +229,75 @@ func TestBuildSnapshot_MergeableState(t *testing.T) {
 	})
 	if err != nil || s.MergeableState != "clean" {
 		t.Fatalf("MergeableState = %q, %v", s.MergeableState, err)
+	}
+}
+
+func TestFeedback(t *testing.T) {
+	t0 := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	prev := Snapshot{
+		Reviews:  []Item{{ID: 1, User: "a", State: "COMMENTED", At: t0}},
+		Comments: []Item{{ID: 1, User: "a", At: t0}},
+	}
+	with := func(reviews, comments []Item) Snapshot {
+		return Snapshot{Reviews: append(slices.Clone(prev.Reviews), reviews...), Comments: append(slices.Clone(prev.Comments), comments...)}
+	}
+	later := t0.Add(time.Minute)
+	for _, tc := range []struct {
+		name string
+		cur  Snapshot
+		want int
+	}{
+		{"nothing new", prev, 0},
+		{"changes requested", with([]Item{{ID: 2, User: "b", State: "CHANGES_REQUESTED", At: later}}, nil), 1},
+		{"approved", with([]Item{{ID: 2, User: "b", State: "APPROVED", At: later}}, nil), 1},
+		{"commented", with([]Item{{ID: 2, User: "b", State: "COMMENTED", At: later}}, nil), 1},
+		{"pending", with([]Item{{ID: 2, User: "b", State: "PENDING"}}, nil), 0},
+		{"dismissed", with([]Item{{ID: 2, User: "b", State: "DISMISSED", At: later}}, nil), 0},
+		{"human comment", with(nil, []Item{{ID: 2, User: "b", At: later}}), 1},
+		{"bot comment", with(nil, []Item{{ID: 2, User: "ci[bot]", Bot: true, At: later}}), 0},
+	} {
+		if got := Feedback(prev, tc.cur, time.Time{}); len(got) != tc.want {
+			t.Errorf("%s: feedback = %+v, want %d", tc.name, got, tc.want)
+		}
+	}
+	// A review already in the first snapshot counts when it is after since.
+	cur := with([]Item{{ID: 2, User: "b", State: "APPROVED", At: later}}, nil)
+	if got := Feedback(cur, cur, t0.Add(time.Second)); len(got) != 1 || got[0] != (Change{Kind: "review", Name: "b", To: "APPROVED"}) {
+		t.Errorf("review after since: feedback = %+v", got)
+	}
+	if got := Feedback(cur, cur, later.Add(time.Second)); len(got) != 0 {
+		t.Errorf("review before since: feedback = %+v", got)
+	}
+}
+
+func TestEvaluate_Since(t *testing.T) {
+	t0 := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	s := Snapshot{
+		Reviews:  []Item{{ID: 1, User: "a", State: "APPROVED", At: t0}},
+		Comments: []Item{{ID: 1, User: "a", At: t0}},
+	}
+	for _, cond := range []Condition{Review, Comment, Changed} {
+		if met, _ := Evaluate(cond, s, s, t0.Add(-time.Minute)); !met {
+			t.Errorf("%s: item after since in the first snapshot: met = false", cond)
+		}
+		if met, _ := Evaluate(cond, s, s, t0.Add(time.Minute)); met {
+			t.Errorf("%s: item before since: met = true", cond)
+		}
+	}
+}
+
+func TestBuildSnapshot_ItemTimesAndBots(t *testing.T) {
+	s, err := BuildSnapshot(map[gh.Resource]json.RawMessage{
+		gh.Reviews: json.RawMessage(`[{"id":1,"state":"APPROVED","submitted_at":"2026-12-03T10:00:00Z","user":{"login":"r","type":"User"}}]`),
+		gh.Comments: json.RawMessage(`[{"id":2,"created_at":"2026-12-03T10:01:00Z","user":{"login":"ci[bot]","type":"Bot"}},
+			{"id":3,"created_at":"2026-12-03T10:02:00Z","user":{"login":"h"}}]`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	if !s.Reviews[0].At.Equal(want) || s.Reviews[0].Bot || !s.Comments[0].Bot || s.Comments[1].Bot ||
+		!s.Comments[1].At.Equal(want.Add(2*time.Minute)) {
+		t.Errorf("snapshot = %+v", s)
 	}
 }

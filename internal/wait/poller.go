@@ -18,6 +18,9 @@ const (
 	StatusMet     = "met"
 	StatusPending = "pending" // the timeout expired first
 	StatusFailed  = "failed"  // the condition can no longer be met
+	// StatusFeedback: a review or a comment arrived on a PR while waiting
+	// for its checks or its merge (see Interrupts); it is in the changes.
+	StatusFeedback = "feedback"
 )
 
 // Default intervals.
@@ -58,6 +61,9 @@ type Request struct {
 	Ref     ref.Ref
 	Cond    Condition
 	Timeout time.Duration
+	// Since counts as new any review or comment made after it, even one
+	// already there when the wait starts. Zero means the start of the wait.
+	Since time.Time
 	// Fetch reads with the token of Scope. A new poller keeps the Fetch of
 	// the request that created it.
 	Fetch Fetch
@@ -65,12 +71,15 @@ type Request struct {
 
 // Result is the outcome of a wait.
 type Result struct {
-	Status    string        `json:"status"`
-	Condition Condition     `json:"condition"`
-	Changes   []Change      `json:"changes"`
-	State     Snapshot      `json:"state"`
-	Polls     int           `json:"polls"`    // poll cycles run while waiting
-	Duration  time.Duration `json:"duration"` // time spent waiting
+	Status    string    `json:"status"`
+	Condition Condition `json:"condition"`
+	Changes   []Change  `json:"changes"`
+	State     Snapshot  `json:"state"`
+	// Since is the instant reviews and comments were counted from: pass it
+	// as the Since of the next wait so nothing that arrives in between is lost.
+	Since    time.Time     `json:"since"`
+	Polls    int           `json:"polls"`    // poll cycles run while waiting
+	Duration time.Duration `json:"duration"` // time spent waiting
 }
 
 // Saved returns the polls a loop at baseline would have made over d, minus
@@ -172,7 +181,12 @@ func (p *Pool) Wait(ctx context.Context, req Request) (Result, error) {
 	}
 	pl := p.subscribe(req, w)
 
-	res := Result{Condition: req.Cond, Changes: []Change{}}
+	// GitHub stamps reviews and comments to the second.
+	since := start.Truncate(time.Second)
+	if !req.Since.IsZero() && req.Since.Before(since) {
+		since = req.Since
+	}
+	res := Result{Condition: req.Cond, Changes: []Change{}, Since: since}
 	finish := func(status string) (Result, error) {
 		p.mu.Lock()
 		res.Polls = w.polls
@@ -201,13 +215,15 @@ func (p *Pool) Wait(ctx context.Context, req Request) (Result, error) {
 				first = &u.snap
 			}
 			var met bool
-			met, res.Changes = Evaluate(req.Cond, *first, u.snap)
+			met, res.Changes = Evaluate(req.Cond, *first, u.snap, since)
 			res.State = u.snap
 			switch {
 			case met:
 				return finish(StatusMet)
 			case Failed(req.Cond, u.snap):
 				return finish(StatusFailed)
+			case Interrupts(req.Ref.Kind, req.Cond) && len(Feedback(*first, u.snap, since)) > 0:
+				return finish(StatusFeedback)
 			}
 		}
 	}

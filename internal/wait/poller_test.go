@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -247,5 +249,85 @@ func TestInterval_BackoffCountsThrottle(t *testing.T) {
 	}
 	if cs.n[gh.CounterThrottle] != 1 {
 		t.Errorf("throttle = %d, want 1", cs.n[gh.CounterThrottle])
+	}
+}
+
+var prRef = ref.Ref{Host: ref.Host, Owner: "o", Repo: "r", Number: 2, Kind: ref.PR}
+
+// prStub serves canned PR resources that a test can change between polls.
+type prStub struct {
+	mu    sync.Mutex
+	parts map[gh.Resource]string
+}
+
+func newPRStub() *prStub {
+	return &prStub{parts: map[gh.Resource]string{
+		gh.PR:             `{"pull":{"state":"open"},"reviews":[],"checks":{"checks":[]}}`,
+		gh.Checks:         `{"checks":[{"name":"ci","status":"in_progress"}]}`,
+		gh.RequiredChecks: `{"contexts":[]}`,
+		gh.Reviews:        `[]`,
+		gh.Comments:       `[]`,
+	}}
+}
+
+func (s *prStub) set(what gh.Resource, data string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.parts[what] = data
+}
+
+func (s *prStub) fetch(_ context.Context, _ ref.Ref, what gh.Resource) (json.RawMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return json.RawMessage(s.parts[what]), nil
+}
+
+const approved = `[{"id":9,"state":"APPROVED","submitted_at":"%s","user":{"login":"rev","type":"User"}}]`
+
+func TestWait_FeedbackInterruptsChecksWait(t *testing.T) {
+	stub := newPRStub()
+	var polls atomic.Int64
+	p := NewPool(Config{ChecksBase: 10 * time.Millisecond, OnPoll: func() {
+		if polls.Add(1) == 2 {
+			stub.set(gh.Reviews, fmt.Sprintf(`[{"id":9,"state":"CHANGES_REQUESTED","submitted_at":"%s","user":{"login":"rev"}}]`,
+				time.Now().UTC().Format(time.RFC3339)))
+		}
+	}})
+	defer p.Close()
+	res, err := p.Wait(context.Background(), Request{Scope: "s", Ref: prRef, Cond: ChecksGreen, Timeout: 3 * time.Second, Fetch: stub.fetch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != StatusFeedback || len(res.Changes) == 0 ||
+		!slices.Contains(res.Changes, Change{Kind: "review", Name: "rev", To: "CHANGES_REQUESTED"}) {
+		t.Errorf("result = %+v", res)
+	}
+}
+
+func TestWait_ReviewBetweenTwoWaits(t *testing.T) {
+	stub := newPRStub()
+	p := NewPool(Config{OtherBase: time.Hour, Grace: time.Hour})
+	defer p.Close()
+	req := Request{Scope: "s", Ref: prRef, Cond: Review, Timeout: 50 * time.Millisecond, Fetch: stub.fetch}
+	first, err := p.Wait(context.Background(), req)
+	if err != nil || first.Status != StatusPending || first.Since.IsZero() {
+		t.Fatalf("first wait = %+v, %v", first, err)
+	}
+	// The review lands while nobody waits; the poller still has its old
+	// snapshot, so a later poll would make it part of the baseline.
+	stub.set(gh.Reviews, fmt.Sprintf(approved, time.Now().UTC().Add(-10*time.Millisecond).Format(time.RFC3339Nano)))
+	time.Sleep(1100 * time.Millisecond) // the next wait starts in a later second
+	plain := req
+	plain.Timeout = 50 * time.Millisecond
+	p2 := NewPool(Config{OtherBase: time.Hour})
+	defer p2.Close()
+	if res, _ := p2.Wait(context.Background(), plain); res.Status != StatusPending {
+		t.Fatalf("without since: %+v, want pending (the review is in the baseline)", res)
+	}
+	req.Since = first.Since
+	req.Timeout = time.Second
+	res, err := p2.Wait(context.Background(), req)
+	if err != nil || res.Status != StatusMet || res.Polls > 1 || !res.Since.Equal(first.Since) {
+		t.Errorf("second wait with since = %+v, %v", res, err)
 	}
 }

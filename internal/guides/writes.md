@@ -15,7 +15,7 @@ invalidate the cache of what they touch, so the next `get` sees the change.
 
 `pr merge` applies no criteria: you decide when, GitHub decides if it can. If
 GitHub refuses it exits 4 with `"status":"rejected"` and its `reason`;
-`octoguard wait pr <ref> --until changed`, then decide again.
+`octoguard wait pr <ref> --until changed --since <time of the rejection>`, then decide again.
 
 `create` uses `--repo owner/repo` or the `origin` remote of the current directory.
 Reviewers are logins or `org/team`; `@me` is you. Assignees GitHub drops

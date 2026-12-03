@@ -474,3 +474,12 @@ func TestGet_RESTEntryWinsOverFreshGraphQLEntry(t *testing.T) {
 		t.Errorf("graphql_points_saved = %d, want 0", got)
 	}
 }
+
+func TestGraphQLUser_Bot(t *testing.T) {
+	if u := user(&gqlActor{Login: "ci", Typename: "Bot"}); u["type"] != "Bot" || u["login"] != "ci" {
+		t.Errorf("bot = %v", u)
+	}
+	if u := user(&gqlActor{Login: "h", Typename: "User"}); u["type"] != "" {
+		t.Errorf("user = %v", u)
+	}
+}

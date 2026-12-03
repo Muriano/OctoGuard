@@ -357,7 +357,7 @@ func (s *server) wait(ctx context.Context, req Request) Response {
 	tok := auth.FromValue(req.Token)
 	c := s.client(tok)
 	res, err := s.pool.Wait(ctx, wait.Request{
-		Scope: gh.Scope(a.Ref.Host, tok), Ref: a.Ref, Cond: a.Condition, Timeout: a.Timeout,
+		Scope: gh.Scope(a.Ref.Host, tok), Ref: a.Ref, Cond: a.Condition, Timeout: a.Timeout, Since: a.Since,
 		Fetch: func(ctx context.Context, r ref.Ref, what gh.Resource) (json.RawMessage, error) {
 			res, err := c.Get(ctx, r, what, gh.GetOpts{})
 			return res.Data, err

@@ -22,7 +22,7 @@ import (
 
 // ErrPending is returned by `wait` when the timeout expires before the
 // condition is met; the process exits with code 3.
-var ErrPending = errors.New("wait: timed out with the condition still pending; run the same command again to keep waiting")
+var ErrPending = errors.New("wait: timed out with the condition still pending; run the same command again with --since <since> to keep waiting")
 
 // fallbackMinInterval is the slowest pace of a wait polled in-process when
 // the daemon is unavailable.
@@ -31,7 +31,7 @@ const fallbackMinInterval = 60 * time.Second
 var waitKinds = map[string]ref.Kind{"pr": ref.PR, "issue": ref.Issue, "run": ref.Run}
 
 func newWaitCmd() *cobra.Command {
-	var until string
+	var until, sinceFlag string
 	var timeout time.Duration
 	cmd := &cobra.Command{
 		Use:   "wait pr|issue|run <ref>",
@@ -40,7 +40,11 @@ func newWaitCmd() *cobra.Command {
 			"  pr:    --until checks-done|checks-green|review|comment|merged|closed|changed\n" +
 			"  issue: --until comment|closed|labeled|changed\n" +
 			"  run:   --until done (default)\n" +
-			"Exit codes: 0 met or failed (see \"status\"), 3 pending (timed out: call again).",
+			"A pr wait for checks-done, checks-green, merged or closed also ends with status\n" +
+			"\"feedback\" when a review (approve, request changes, comment) or a comment arrives.\n" +
+			"--since <RFC3339|duration> counts reviews and comments made after it as new, even\n" +
+			"if they predate the wait; pass the \"since\" of the previous wait when calling again.\n" +
+			"Exit codes: 0 met, failed or feedback (see \"status\"), 3 pending (timed out: call again).",
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			kind, ok := waitKinds[args[0]]
@@ -60,6 +64,10 @@ func newWaitCmd() *cobra.Command {
 			if timeout <= 0 {
 				return fmt.Errorf("%w: --timeout must be positive", ref.ErrUsage)
 			}
+			since, err := parseSince(sinceFlag, time.Now())
+			if err != nil {
+				return err
+			}
 			cwd, err := os.Getwd()
 			if err != nil {
 				return err
@@ -73,7 +81,7 @@ func newWaitCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := runWait(ctx, cmd, tok, daemon.WaitArgs{Ref: r, Condition: cond, Timeout: timeout})
+			res, err := runWait(ctx, cmd, tok, daemon.WaitArgs{Ref: r, Condition: cond, Timeout: timeout, Since: since})
 			if err != nil {
 				return err
 			}
@@ -88,7 +96,22 @@ func newWaitCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&until, "until", "", "condition to wait for (see above)")
 	cmd.Flags().DurationVar(&timeout, "timeout", 8*time.Minute, "give up and report pending after this long")
+	cmd.Flags().StringVar(&sinceFlag, "since", "", "count reviews and comments made after this as new: RFC3339 time or a duration ago (10m)")
 	return cmd
+}
+
+// parseSince reads --since: an RFC3339 time or a positive duration before now.
+func parseSince(s string, now time.Time) (time.Time, error) {
+	if s == "" {
+		return time.Time{}, nil
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, nil
+	}
+	if d, err := time.ParseDuration(s); err == nil && d > 0 {
+		return now.Add(-d), nil
+	}
+	return time.Time{}, fmt.Errorf("%w: --since %q: use an RFC3339 time (2026-12-03T10:00:00Z) or a duration (10m)", ref.ErrUsage, s)
 }
 
 // runWait waits through the daemon or, when it is unavailable, polls
@@ -140,7 +163,7 @@ func waitInProcess(ctx context.Context, cmd *cobra.Command, tok auth.Token, ch *
 	pool := wait.NewPool(wait.Config{Gov: gov, Counters: ch, MinInterval: fallbackMinInterval})
 	defer pool.Close()
 	return pool.Wait(ctx, wait.Request{
-		Scope: gh.Scope(a.Ref.Host, tok), Ref: a.Ref, Cond: a.Condition, Timeout: a.Timeout,
+		Scope: gh.Scope(a.Ref.Host, tok), Ref: a.Ref, Cond: a.Condition, Timeout: a.Timeout, Since: a.Since,
 		Fetch: func(ctx context.Context, r ref.Ref, what gh.Resource) (json.RawMessage, error) {
 			res, err := c.Get(ctx, r, what, gh.GetOpts{})
 			return res.Data, err
@@ -155,8 +178,9 @@ func printWait(cmd *cobra.Command, r ref.Ref, res wait.Result) error {
 	}
 	out := cmd.OutOrStdout()
 	if format == "text" {
-		_, err = fmt.Fprintf(out, "%s %s %s changes=%d polls=%d waited=%s\n",
-			r.Key(), res.Condition, res.Status, len(res.Changes), res.Polls, res.Duration.Round(time.Second))
+		_, err = fmt.Fprintf(out, "%s %s %s changes=%d polls=%d waited=%s since=%s\n",
+			r.Key(), res.Condition, res.Status, len(res.Changes), res.Polls, res.Duration.Round(time.Second),
+			res.Since.UTC().Format(time.RFC3339))
 		return err
 	}
 	return json.NewEncoder(out).Encode(map[string]any{
@@ -165,6 +189,7 @@ func printWait(cmd *cobra.Command, r ref.Ref, res wait.Result) error {
 		"status":         res.Status,
 		"condition":      res.Condition,
 		"changes":        res.Changes,
+		"since":          res.Since.UTC().Format(time.RFC3339),
 		"state":          res.State,
 	})
 }

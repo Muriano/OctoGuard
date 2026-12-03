@@ -318,7 +318,7 @@ func (rd *read) required(r ref.Ref, branch string) (json.RawMessage, error) {
 
 // GraphQL reads. Lists take the most recent 100 items.
 
-const gqlUser = `author { login }`
+const gqlUser = `author { login __typename }`
 
 const gqlReview = `databaseId state body submittedAt ` + gqlUser
 
@@ -347,7 +347,8 @@ var gqlQueries = map[Resource]string{
 }
 
 type gqlActor struct {
-	Login string `json:"login"`
+	Login    string `json:"login"`
+	Typename string `json:"__typename"`
 }
 
 type gqlLabels struct {
@@ -532,6 +533,9 @@ func normalizeGraphQL(r ref.Ref, what Resource, data []byte) ([]byte, error) {
 func user(a *gqlActor) map[string]string {
 	if a == nil {
 		return nil // deleted ("ghost") account
+	}
+	if a.Typename == "Bot" {
+		return map[string]string{"login": a.Login, "type": "Bot"}
 	}
 	return map[string]string{"login": a.Login}
 }

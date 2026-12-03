@@ -69,7 +69,7 @@ var outputSchemas = map[string]*outputSchema{
 	"skills install":    skillsSchema,
 	"skills update":     skillsSchema,
 	"stats":             {Format: "text", Fields: []string{"schema_version", "since", "baseline", "at", "quota", "saved", "hourly", "rate_limits"}, Note: "a panel by default; the fields are for an explicit --format json"},
-	"wait":              {Format: "json", Fields: []string{"schema_version", "ref", "status", "condition", "changes", "state"}, Note: "status: met|failed|pending"},
+	"wait":              {Format: "json", Fields: []string{"schema_version", "ref", "status", "condition", "changes", "since", "state"}, Note: "status: met|failed|feedback|pending"},
 }
 
 // extraExitCodes are the exit codes of a command beyond 0, 1 and 2.

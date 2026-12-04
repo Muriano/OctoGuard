@@ -18,6 +18,8 @@ Key commands (`<ref>` is `owner/repo#N`, a github.com URL or a bare `N`):
     octoguard pr comment <ref> --body "..."        # spaced write that invalidates the cache
 
 Output is JSON with `"schema_version": 1`. Exit code 3 from `wait` means
-`pending`: run the same command again, without a sleep.
+`pending`: run it again with `--since <since from the output>`, without a sleep.
+A PR wait on checks or merge ends with `"status":"feedback"` when a review or
+comment arrives: read it (`octoguard get reviews <ref>`) and act on it.
 
 Before your first GitHub call, run `octoguard guide quickstart`.

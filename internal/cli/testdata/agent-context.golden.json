@@ -966,6 +966,12 @@
           "usage": "output format: json|text"
         },
         {
+          "name": "since",
+          "type": "string",
+          "default": "",
+          "usage": "count reviews and comments made after this as new: RFC3339 time or a duration ago (10m)"
+        },
+        {
           "name": "timeout",
           "type": "duration",
           "default": "8m0s",
@@ -992,9 +998,10 @@
           "status",
           "condition",
           "changes",
+          "since",
           "state"
         ],
-        "note": "status: met|failed|pending"
+        "note": "status: met|failed|feedback|pending"
       }
     }
   ]

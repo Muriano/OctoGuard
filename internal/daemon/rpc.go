@@ -65,6 +65,8 @@ type WaitArgs struct {
 	Ref       ref.Ref        `json:"ref"`
 	Condition wait.Condition `json:"condition"`
 	Timeout   time.Duration  `json:"timeout"`
+	// Since: see wait.Request. Zero means the start of the wait.
+	Since time.Time `json:"since"`
 }
 
 // Status is the data of OpStatus.

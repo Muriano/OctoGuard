@@ -23,6 +23,7 @@ type waitOutput struct {
 	Changes       []struct {
 		Kind string `json:"kind"`
 	} `json:"changes"`
+	Since string `json:"since"`
 	State struct {
 		State  string `json:"state"`
 		Checks []struct {
@@ -89,6 +90,8 @@ func TestWait_ChecksGreenFailedExit0(t *testing.T) {
 	srv.SetResource("/repos/o/r/commits/abc/status", []byte(`{"statuses":[]}`), `"s"`)
 	srv.SetResource("/repos/o/r/branches/main", []byte(`{"protection":{}}`), `"b"`)
 	srv.SetResource("/repos/o/r/rules/branches/main", []byte(`[]`), `"r"`)
+	srv.SetResource("/repos/o/r/pulls/1/reviews", []byte(`[]`), `"v"`)
+	srv.SetResource("/repos/o/r/issues/1/comments", []byte(`[]`), `"m"`)
 	setDial(t, noDaemon)
 
 	stdout, stderr, err := run(t, "--api-url", srv.URL, "wait", "pr", "o/r#1", "--until", "checks-green", "--timeout", "5s")
@@ -131,9 +134,49 @@ func TestWait_UsageErrors(t *testing.T) {
 		{"wait", "pr", "o/r#1"},                         // --until required
 		{"wait", "issue", "o/r#1", "--until", "merged"}, // not an issue condition
 		{"wait", "pr", "o/r#1", "--until", "closed", "--timeout", "0s"},
+		{"wait", "pr", "o/r#1", "--until", "review", "--since", "yesterday"},
+		{"wait", "pr", "o/r#1", "--until", "review", "--since", "-5m"},
 	} {
 		if _, _, err := run(t, args...); !errors.Is(err, ref.ErrUsage) {
 			t.Errorf("%v: err = %v, want a usage error", args, err)
+		}
+	}
+}
+
+func TestWait_FeedbackSinceThroughDaemon(t *testing.T) {
+	isolate(t)
+	srv := fakegh.New(t)
+	srv.SetResource("/repos/o/r/pulls/1", []byte(`{"number":1,"state":"open","head":{"sha":"abc"},"base":{"ref":"main"}}`), `"p"`)
+	srv.SetResource("/repos/o/r/commits/abc/check-runs", []byte(`{"check_runs":[{"name":"ci","status":"in_progress","conclusion":null}]}`), `"c"`)
+	srv.SetResource("/repos/o/r/commits/abc/status", []byte(`{"statuses":[]}`), `"s"`)
+	srv.SetResource("/repos/o/r/branches/main", []byte(`{"protection":{}}`), `"b"`)
+	srv.SetResource("/repos/o/r/rules/branches/main", []byte(`[]`), `"r"`)
+	// The review predates the wait: only --since makes it count.
+	srv.SetResource("/repos/o/r/pulls/1/reviews", []byte(`[{"id":5,"state":"CHANGES_REQUESTED",
+		"submitted_at":"2026-12-03T10:00:00Z","user":{"login":"rev","type":"User"}}]`), `"v"`)
+	srv.SetResource("/repos/o/r/issues/1/comments", []byte(`[]`), `"m"`)
+	startDaemon(t, srv.URL)
+	setDial(t, daemon.DialRunning)
+
+	stdout, stderr, err := run(t, "wait", "pr", "o/r#1", "--until", "checks-green", "--since", "2026-12-03T09:00:00Z", "--timeout", "5s")
+	if err != nil {
+		t.Fatalf("wait: %v (stderr %q)", err, stderr)
+	}
+	w := decodeWait(t, stdout)
+	if w.Status != "feedback" || len(w.Changes) == 0 || w.Changes[0].Kind != "review" || w.Since != "2026-12-03T09:00:00Z" {
+		t.Fatalf("unexpected output: %s", stdout)
+	}
+}
+
+func TestParseSince(t *testing.T) {
+	now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	for in, want := range map[string]time.Time{
+		"":                     {},
+		"10m":                  now.Add(-10 * time.Minute),
+		"2026-12-03T09:00:00Z": now.Add(-time.Hour),
+	} {
+		if got, err := parseSince(in, now); err != nil || !got.Equal(want) {
+			t.Errorf("parseSince(%q) = %v, %v; want %v", in, got, err, want)
 		}
 	}
 }

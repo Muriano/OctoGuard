@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Muriano/OctoGuard/internal/gh"
 	"github.com/Muriano/OctoGuard/internal/ref"
@@ -48,8 +49,24 @@ func ParseCondition(kind ref.Kind, s string) (Condition, error) {
 	return "", fmt.Errorf("%w: unknown condition %q for a %s: use %s", ref.ErrUsage, s, kind, strings.Join(names, ", "))
 }
 
-// Needs lists the resources a condition reads.
+// Interrupts reports whether a wait for c on a ref of kind also ends, with
+// StatusFeedback, when a review or a comment arrives: the agent should hear
+// about it now, not when CI finishes.
+func Interrupts(kind ref.Kind, c Condition) bool {
+	return kind == ref.PR && (c == ChecksDone || c == ChecksGreen || c == Merged || c == Closed)
+}
+
+// Needs lists the resources a condition reads, the reviews and comments
+// included when the condition is interrupted by feedback.
 func Needs(kind ref.Kind, c Condition) []gh.Resource {
+	switch {
+	case Interrupts(kind, c) && (c == Merged || c == Closed):
+		return []gh.Resource{gh.PR, gh.Comments} // the PR carries the reviews
+	case Interrupts(kind, c) && c == ChecksDone:
+		return []gh.Resource{gh.Checks, gh.Reviews, gh.Comments}
+	case Interrupts(kind, c):
+		return []gh.Resource{gh.Checks, gh.RequiredChecks, gh.Reviews, gh.Comments}
+	}
 	switch c {
 	case ChecksDone:
 		return []gh.Resource{gh.Checks}
@@ -79,6 +96,10 @@ type Item struct {
 	ID    int64  `json:"id"`
 	User  string `json:"user,omitempty"`
 	State string `json:"state,omitempty"` // reviews only
+	// At is when it was submitted (reviews) or created (comments); zero when
+	// unknown, e.g. a pending review.
+	At  time.Time `json:"-"`
+	Bot bool      `json:"-"`
 }
 
 // Snapshot is the normalized state of a resource at one point in time. Only
@@ -185,10 +206,13 @@ func (s *Snapshot) setIssue(data json.RawMessage) error {
 
 func items(data json.RawMessage) ([]Item, error) {
 	var raw []struct {
-		ID    int64  `json:"id"`
-		State string `json:"state"`
-		User  *struct {
+		ID          int64      `json:"id"`
+		State       string     `json:"state"`
+		SubmittedAt *time.Time `json:"submitted_at"`
+		CreatedAt   *time.Time `json:"created_at"`
+		User        *struct {
 			Login string `json:"login"`
+			Type  string `json:"type"`
 		} `json:"user"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -197,8 +221,15 @@ func items(data json.RawMessage) ([]Item, error) {
 	out := make([]Item, 0, len(raw))
 	for _, r := range raw {
 		it := Item{ID: r.ID, State: r.State}
+		switch {
+		case r.SubmittedAt != nil:
+			it.At = *r.SubmittedAt
+		case r.CreatedAt != nil:
+			it.At = *r.CreatedAt
+		}
 		if r.User != nil {
 			it.User = r.User.Login
+			it.Bot = r.User.Type == "Bot" || strings.HasSuffix(r.User.Login, "[bot]")
 		}
 		out = append(out, it)
 	}
@@ -206,9 +237,11 @@ func items(data json.RawMessage) ([]Item, error) {
 }
 
 // Evaluate reports whether cond holds for cur, given prev, the snapshot taken
-// when the wait started, and every change from prev to cur.
-func Evaluate(cond Condition, prev, cur Snapshot) (met bool, changes []Change) {
-	changes = diff(prev, cur)
+// when the wait started, and every change from prev to cur. A review or
+// comment is new when it is not in prev or, with since set, when it was made
+// after since: one that arrived between two waits is not lost.
+func Evaluate(cond Condition, prev, cur Snapshot, since time.Time) (met bool, changes []Change) {
+	changes = diff(prev, cur, since)
 	has := func(kind string) bool {
 		return slices.ContainsFunc(changes, func(c Change) bool { return c.Kind == kind && (kind != "label" || c.To != "") })
 	}
@@ -290,7 +323,38 @@ func green(s Snapshot) bool {
 	return true
 }
 
-func diff(prev, cur Snapshot) []Change {
+// Feedback returns the reviews and the comments new in cur (see Evaluate)
+// that a waiting agent should hear about: reviews that approve, request
+// changes or comment, and comments by people rather than bots.
+func Feedback(prev, cur Snapshot, since time.Time) []Change {
+	out := []Change{}
+	for _, it := range fresh(prev.Reviews, cur.Reviews, since) {
+		switch it.State {
+		case "APPROVED", "CHANGES_REQUESTED", "COMMENTED":
+			out = append(out, Change{Kind: "review", Name: it.User, To: it.State})
+		}
+	}
+	for _, it := range fresh(prev.Comments, cur.Comments, since) {
+		if !it.Bot {
+			out = append(out, Change{Kind: "comment", Name: it.User})
+		}
+	}
+	return out
+}
+
+// fresh returns the items of cur not in prev or made after since.
+func fresh(prev, cur []Item, since time.Time) []Item {
+	var out []Item
+	for _, it := range cur {
+		if !slices.ContainsFunc(prev, func(p Item) bool { return p.ID == it.ID }) ||
+			(!since.IsZero() && !it.At.IsZero() && !it.At.Before(since)) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func diff(prev, cur Snapshot, since time.Time) []Change {
 	changes := []Change{}
 	add := func(kind, name, from, to string) {
 		changes = append(changes, Change{Kind: kind, Name: name, From: from, To: to})
@@ -319,10 +383,8 @@ func diff(prev, cur Snapshot) []Change {
 		kind       string
 		prev, curr []Item
 	}{{"review", prev.Reviews, cur.Reviews}, {"comment", prev.Comments, cur.Comments}} {
-		for _, it := range k.curr {
-			if !slices.ContainsFunc(k.prev, func(p Item) bool { return p.ID == it.ID }) {
-				add(k.kind, it.User, "", it.State)
-			}
+		for _, it := range fresh(k.prev, k.curr, since) {
+			add(k.kind, it.User, "", it.State)
 		}
 	}
 	for _, c := range cur.Checks {

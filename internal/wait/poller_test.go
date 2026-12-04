@@ -331,3 +331,24 @@ func TestWait_ReviewBetweenTwoWaits(t *testing.T) {
 		t.Errorf("second wait with since = %+v, %v", res, err)
 	}
 }
+
+// A poller kept alive whose interval is long (the governor stretches it
+// when quota runs low) must not answer a new waiter from a stale snapshot:
+// after a rerun, a cancelled check would read as failed with no poll at all.
+func TestWait_StaleSnapshotIsPolledAgain(t *testing.T) {
+	stub := newPRStub()
+	stub.set(gh.Checks, `{"checks":[{"name":"ci","status":"completed","conclusion":"cancelled"}]}`)
+	// MinInterval stands for the governor: the next tick is far away.
+	p := NewPool(Config{ChecksBase: 50 * time.Millisecond, MinInterval: time.Hour, Grace: time.Hour})
+	defer p.Close()
+	req := Request{Scope: "s", Ref: prRef, Cond: ChecksGreen, Timeout: 300 * time.Millisecond, Fetch: stub.fetch}
+	if r, _ := p.Wait(context.Background(), req); r.Status != StatusFailed {
+		t.Fatalf("first wait = %+v", r)
+	}
+	stub.set(gh.Checks, `{"checks":[{"name":"ci","status":"queued"}]}`)
+	time.Sleep(100 * time.Millisecond) // older than the waiter's base interval
+	r, err := p.Wait(context.Background(), req)
+	if err != nil || r.Status != StatusPending || r.Polls == 0 {
+		t.Errorf("second wait = %+v, %v; want pending after a fresh poll", r, err)
+	}
+}

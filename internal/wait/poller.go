@@ -137,6 +137,7 @@ type poller struct {
 	needs   []gh.Resource // of the last waiters, kept through the grace
 	base    time.Duration
 	snap    *Snapshot
+	snapAt  time.Time     // when snap was read
 	have    []gh.Resource // resources snap was built from
 	flight  []gh.Resource // resources of the poll in flight; nil if none
 	grace   *time.Timer
@@ -230,8 +231,10 @@ func (p *Pool) Wait(ctx context.Context, req Request) (Result, error) {
 }
 
 // subscribe adds w to the poller of req, creating it. A poller that already
-// holds a snapshot with every resource w needs serves it without a call;
-// otherwise it polls now.
+// holds a snapshot with every resource w needs, read within w's base
+// interval, serves it without a call; otherwise it polls now. An older
+// snapshot is not served: a poller slowed down by a low quota would answer
+// from stale data, e.g. failed for a check that was rerun since.
 func (p *Pool) subscribe(req Request, w *waiter) *poller {
 	key := req.Scope + "|" + req.Ref.Key()
 	p.mu.Lock()
@@ -252,7 +255,7 @@ func (p *Pool) subscribe(req Request, w *waiter) *poller {
 	}
 	pl.waiters[w] = struct{}{}
 	switch {
-	case pl.snap != nil && covers(pl.have, w.needs):
+	case pl.snap != nil && covers(pl.have, w.needs) && time.Since(pl.snapAt) < w.base:
 		w.updates <- update{snap: *pl.snap}
 	case pl.flight != nil && covers(pl.flight, w.needs):
 		// The poll in flight will hand it its snapshot.
@@ -358,7 +361,7 @@ func (p *Pool) poll(ctx context.Context, pl *poller) {
 	defer p.mu.Unlock()
 	pl.flight = nil
 	if err == nil {
-		pl.snap, pl.have = &snap, needs
+		pl.snap, pl.snapAt, pl.have = &snap, time.Now(), needs
 	}
 	for w := range pl.waiters {
 		w.polls++

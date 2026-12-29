@@ -77,6 +77,9 @@ type Result struct {
 // ErrUnauthorized is wrapped by the error of a 401 response.
 var ErrUnauthorized = errors.New("GitHub rejected the token (401): check GH_TOKEN/GITHUB_TOKEN or run `gh auth login`")
 
+// errScopes is a GraphQL query refused because the token lacks a scope it needs.
+var errScopes = errors.New("github: graphql: missing token scope")
+
 // APIError is a non-success answer from GitHub.
 type APIError struct {
 	Status  int
@@ -174,6 +177,10 @@ func (c *Client) Get(ctx context.Context, r ref.Ref, what Resource, opt GetOpts)
 	var err error
 	if via == route.GraphQL {
 		data, err = rd.graphQLResource(r, what)
+		if errors.Is(err, errScopes) {
+			via = route.REST
+			data, err = rd.restResource(r, what)
+		}
 	} else {
 		data, err = rd.restResource(r, what)
 	}
@@ -371,6 +378,8 @@ func (rd *read) graphQL(key, query string, vars map[string]any, normalize func(d
 		case first.Type == "RATE_LIMIT" || first.Type == "RATE_LIMITED" || first.Code == "graphql_rate_limit":
 			rd.count(CounterRateLimitHit, 1)
 			return nil, &RateLimitError{Resource: "graphql", Wait: rd.untilReset("graphql")}
+		case first.Type == "INSUFFICIENT_SCOPES":
+			return nil, fmt.Errorf("%w: %s", errScopes, first.Message)
 		case first.Type == "NOT_FOUND":
 			return nil, &APIError{Status: http.StatusNotFound, Message: first.Message}
 		}

@@ -483,3 +483,71 @@ func TestGraphQLUser_Bot(t *testing.T) {
 		t.Errorf("user = %v", u)
 	}
 }
+
+func TestGet_GraphQLReviewersAndAssignees(t *testing.T) {
+	for name, tc := range map[string]struct{ nodes, want string }{
+		"set": {
+			`"assignees":{"nodes":[{"login":"bo"}]},"reviewRequests":{"nodes":[
+				{"requestedReviewer":{"__typename":"User","login":"ana"}},
+				{"requestedReviewer":{"__typename":"Bot","login":"ci"}},
+				{"requestedReviewer":{"__typename":"Team","slug":"core","name":"Core"}},
+				{"requestedReviewer":null}]}`,
+			`[{"login":"bo"}] [{"login":"ana"},{"login":"ci","type":"Bot"}] [{"name":"Core","slug":"core"}]`,
+		},
+		"none": {`"assignees":{"nodes":[]},"reviewRequests":{"nodes":[]}`, `[] [] []`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.srv.SetResource("/graphql", []byte(`{"data":{"repository":{"pullRequest":{"number":2,"state":"OPEN","headRefOid":"abc",`+tc.nodes+`}}}}`), "")
+			res := e.get(t, prRef, PR, GetOpts{})
+			var pr struct {
+				Pull map[string]json.RawMessage `json:"pull"`
+			}
+			if err := json.Unmarshal(res.Data, &pr); err != nil {
+				t.Fatal(err)
+			}
+			got := string(pr.Pull["assignees"]) + " " + string(pr.Pull["requested_reviewers"]) + " " + string(pr.Pull["requested_teams"])
+			if res.Via != "graphql" || got != tc.want {
+				t.Errorf("via %s: %s, want %s", res.Via, got, tc.want)
+			}
+		})
+	}
+	for _, q := range []string{"assignees(", "reviewRequests("} {
+		if !strings.Contains(gqlQueries[PR], q) {
+			t.Errorf("the PR query does not ask for %s", q)
+		}
+	}
+}
+
+func TestGet_GraphQLIssueAssignees(t *testing.T) {
+	e := newEnv(t)
+	setIssueGraphQL(e)
+	e.srv.SetResource("/graphql", []byte(`{"data":{"repository":{"issue":{"number":1,"state":"OPEN","assignees":{"nodes":[{"login":"bo"}]}}}}}`), "")
+	e.get(t, issueRef, Comments, GetOpts{}) // a REST response reports the low core bucket
+	res := e.get(t, issueRef, Issue, GetOpts{})
+	var is map[string]json.RawMessage
+	if err := json.Unmarshal(res.Data, &is); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(is["assignees"]); res.Via != "graphql" || got != `[{"login":"bo"}]` {
+		t.Errorf("via %s: assignees = %s", res.Via, got)
+	}
+	if !strings.Contains(gqlQueries[Issue], "assignees(") {
+		t.Error("the issue query does not ask for assignees")
+	}
+}
+
+// GraphQL refuses teams to a token without read:org: the read still works,
+// through REST.
+func TestGet_GraphQLMissingScopeFallsBackToREST(t *testing.T) {
+	e := newEnv(t)
+	setPR(e.srv)
+	e.srv.SetResource("/graphql", []byte(`{"errors":[{"type":"INSUFFICIENT_SCOPES","message":"Your token has not been granted the required scopes"}]}`), "")
+	if res := e.get(t, prRef, PR, GetOpts{}); res.Via != "rest" {
+		t.Fatalf("Via = %s, want rest", res.Via)
+	}
+	e.get(t, prRef, PR, GetOpts{})
+	if got := e.srv.GraphQLCalls(); got != 1 {
+		t.Errorf("GraphQLCalls = %d, want 1: later reads stay on REST", got)
+	}
+}

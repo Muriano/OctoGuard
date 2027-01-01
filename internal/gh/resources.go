@@ -330,8 +330,15 @@ const gqlChecks = `commits(last: 1) { nodes { commit { oid statusCheckRollup { c
 	... on StatusContext { context state }
 } } } } } }`
 
+const gqlAssignees = ` assignees(first: 100) { nodes { login } }`
+
+// gqlReviewRequests needs the read:org scope for Team; without it Get falls
+// back to REST.
+const gqlReviewRequests = ` reviewRequests(first: 100) { nodes { requestedReviewer { __typename
+	... on User { login } ... on Bot { login } ... on Mannequin { login } ... on Team { slug name } } } }`
+
 const gqlPull = `number title body state isDraft merged mergeable mergeStateStatus url createdAt updatedAt closedAt mergedAt
-	headRefName headRefOid baseRefName ` + gqlUser + ` labels(first: 100) { nodes { name } }`
+	headRefName headRefOid baseRefName ` + gqlUser + ` labels(first: 100) { nodes { name } }` + gqlAssignees + gqlReviewRequests
 
 const gqlHead = `query($owner: String!, $repo: String!, $number: Int!) { rateLimit { cost } repository(owner: $owner, name: $repo) { `
 
@@ -340,7 +347,7 @@ var gqlQueries = map[Resource]string{
 		` reviews(last: 100) { nodes { ` + gqlReview + ` } } ` + gqlChecks + ` } } }`,
 	Reviews: gqlHead + `pullRequest(number: $number) { reviews(last: 100) { nodes { ` + gqlReview + ` } } } } }`,
 	Issue: gqlHead + `issue(number: $number) { number title body state url createdAt updatedAt closedAt ` +
-		gqlUser + ` labels(first: 100) { nodes { name } } } } }`,
+		gqlUser + ` labels(first: 100) { nodes { name } }` + gqlAssignees + ` } } }`,
 	Comments: gqlHead + `issueOrPullRequest(number: $number) {
 		... on Issue { comments(last: 100) { nodes { ` + gqlComment + ` } } }
 		... on PullRequest { comments(last: 100) { nodes { ` + gqlComment + ` } } } } } }`,
@@ -354,6 +361,20 @@ type gqlActor struct {
 type gqlLabels struct {
 	Nodes []struct {
 		Name string `json:"name"`
+	} `json:"nodes"`
+}
+
+type gqlUsers struct {
+	Nodes []gqlActor `json:"nodes"`
+}
+
+type gqlRequests struct {
+	Nodes []struct {
+		RequestedReviewer *struct {
+			gqlActor
+			Slug string `json:"slug"` // teams only
+			Name string `json:"name"` // teams only
+		} `json:"requestedReviewer"`
 	} `json:"nodes"`
 }
 
@@ -377,24 +398,26 @@ type gqlCommentNode struct {
 type gqlRepo struct {
 	Repository struct {
 		PullRequest *struct {
-			Number      int       `json:"number"`
-			Title       string    `json:"title"`
-			Body        string    `json:"body"`
-			State       string    `json:"state"`
-			IsDraft     bool      `json:"isDraft"`
-			Merged      bool      `json:"merged"`
-			Mergeable   string    `json:"mergeable"`
-			MergeState  string    `json:"mergeStateStatus"`
-			URL         string    `json:"url"`
-			CreatedAt   string    `json:"createdAt"`
-			UpdatedAt   string    `json:"updatedAt"`
-			ClosedAt    *string   `json:"closedAt"`
-			MergedAt    *string   `json:"mergedAt"`
-			HeadRefName string    `json:"headRefName"`
-			HeadRefOid  string    `json:"headRefOid"`
-			BaseRefName string    `json:"baseRefName"`
-			Author      *gqlActor `json:"author"`
-			Labels      gqlLabels `json:"labels"`
+			Number      int         `json:"number"`
+			Title       string      `json:"title"`
+			Body        string      `json:"body"`
+			State       string      `json:"state"`
+			IsDraft     bool        `json:"isDraft"`
+			Merged      bool        `json:"merged"`
+			Mergeable   string      `json:"mergeable"`
+			MergeState  string      `json:"mergeStateStatus"`
+			URL         string      `json:"url"`
+			CreatedAt   string      `json:"createdAt"`
+			UpdatedAt   string      `json:"updatedAt"`
+			ClosedAt    *string     `json:"closedAt"`
+			MergedAt    *string     `json:"mergedAt"`
+			HeadRefName string      `json:"headRefName"`
+			HeadRefOid  string      `json:"headRefOid"`
+			BaseRefName string      `json:"baseRefName"`
+			Author      *gqlActor   `json:"author"`
+			Labels      gqlLabels   `json:"labels"`
+			Assignees   gqlUsers    `json:"assignees"`
+			Requests    gqlRequests `json:"reviewRequests"`
 			Reviews     struct {
 				Nodes []gqlReviewNode `json:"nodes"`
 			} `json:"reviews"`
@@ -429,6 +452,7 @@ type gqlRepo struct {
 			ClosedAt  *string   `json:"closedAt"`
 			Author    *gqlActor `json:"author"`
 			Labels    gqlLabels `json:"labels"`
+			Assignees gqlUsers  `json:"assignees"`
 		} `json:"issue"`
 		IssueOrPullRequest *struct {
 			Comments struct {
@@ -466,7 +490,7 @@ func normalizeGraphQL(r ref.Ref, what Resource, data []byte) ([]byte, error) {
 		return json.Marshal(map[string]any{
 			"number": is.Number, "title": is.Title, "body": is.Body, "state": strings.ToLower(is.State),
 			"html_url": is.URL, "created_at": is.CreatedAt, "updated_at": is.UpdatedAt, "closed_at": is.ClosedAt,
-			"user": user(is.Author), "labels": labels(is.Labels),
+			"user": user(is.Author), "labels": labels(is.Labels), "assignees": users(is.Assignees),
 		})
 	case Comments:
 		if repo.IssueOrPullRequest == nil {
@@ -519,11 +543,13 @@ func normalizeGraphQL(r ref.Ref, what Resource, data []byte) ([]byte, error) {
 	if p.State != "OPEN" {
 		state = "closed"
 	}
+	reviewers, teams := requested(p.Requests)
 	pull := map[string]any{
 		"number": p.Number, "title": p.Title, "body": p.Body, "state": state, "draft": p.IsDraft,
 		"merged": p.Merged, "mergeable": mergeable, "mergeable_state": strings.ToLower(p.MergeState), "html_url": p.URL,
 		"created_at": p.CreatedAt, "updated_at": p.UpdatedAt, "closed_at": p.ClosedAt, "merged_at": p.MergedAt,
-		"user": user(p.Author), "labels": labels(p.Labels),
+		"user": user(p.Author), "labels": labels(p.Labels), "assignees": users(p.Assignees),
+		"requested_reviewers": reviewers, "requested_teams": teams,
 		"head": map[string]string{"ref": p.HeadRefName, "sha": p.HeadRefOid},
 		"base": map[string]string{"ref": p.BaseRefName},
 	}
@@ -538,6 +564,29 @@ func user(a *gqlActor) map[string]string {
 		return map[string]string{"login": a.Login, "type": "Bot"}
 	}
 	return map[string]string{"login": a.Login}
+}
+
+func users(l gqlUsers) []map[string]string {
+	out := []map[string]string{}
+	for _, n := range l.Nodes {
+		out = append(out, user(&n))
+	}
+	return out
+}
+
+// requested splits the review requests into users and teams, as REST does.
+func requested(l gqlRequests) (reviewers, teams []map[string]string) {
+	reviewers, teams = []map[string]string{}, []map[string]string{}
+	for _, n := range l.Nodes {
+		switch r := n.RequestedReviewer; {
+		case r == nil: // a team hidden from the token; the REST pull omits it too
+		case r.Typename == "Team":
+			teams = append(teams, map[string]string{"slug": r.Slug, "name": r.Name})
+		default:
+			reviewers = append(reviewers, user(&r.gqlActor))
+		}
+	}
+	return reviewers, teams
 }
 
 func labels(l gqlLabels) []map[string]string {
